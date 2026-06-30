@@ -11,6 +11,9 @@ import model.CurriculumSubject;
 import model.Subject;
 import model.User;
 import util.ExcelHelper;
+import util.ExcelHelper.ImportResult;
+import util.ExcelHelper.PloRow;
+import util.ExcelHelper.SubjectRow;
 
 import jakarta.servlet.ServletException;
 import jakarta.servlet.annotation.MultipartConfig;
@@ -187,7 +190,8 @@ public class CurriculumServlet extends HttpServlet {
 
     private void showCreate(HttpServletRequest req, HttpServletResponse res)
             throws ServletException, IOException {
-        if (!requireRole(req, res, "Designer", "Admin")) return;
+        // Chỉ Admin được tạo Curriculum mới — Designer chỉ thiết kế Subject.
+        if (!requireRole(req, res, "Admin")) return;
         req.setAttribute("majors", majorDAO.getAllMajors());
         req.setAttribute("isEdit", false);
         forward(req, res, "/WEB-INF/views/curriculum/form.jsp");
@@ -195,7 +199,7 @@ public class CurriculumServlet extends HttpServlet {
 
     private void showEdit(HttpServletRequest req, HttpServletResponse res)
             throws ServletException, IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String id = req.getParameter("id");
         if (!checkEditPermission(req, res, id)) return;
@@ -207,13 +211,14 @@ public class CurriculumServlet extends HttpServlet {
 
     // ===== POST handlers =====
 
-    private void doImportExcel(HttpServletRequest req, HttpServletResponse res) 
+    private void doImportExcel(HttpServletRequest req, HttpServletResponse res)
             throws ServletException, IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
-            return;
 
         String curriculumId = req.getParameter("curriculumId");
         boolean editMode = curriculumId != null && !curriculumId.trim().isEmpty();
+
+        // Chỉ Admin được tạo/sửa Curriculum bằng Excel — Designer chỉ thiết kế Subject.
+        if (!requireRole(req, res, "Admin")) return;
 
         Curriculum baseCurriculum = null;
         if (editMode) {
@@ -226,31 +231,63 @@ public class CurriculumServlet extends HttpServlet {
         }
 
         try {
-            Part filePart = req.getPart("excelFile"); 
+            Part filePart = req.getPart("excelFile");
             if (filePart != null && filePart.getSize() > 0) {
                 InputStream fileContent = filePart.getInputStream();
 
-                Curriculum importedData = ExcelHelper.parseCurriculumExcel(fileContent);
+                // Parse all 3 sheets at once
+                ImportResult result = ExcelHelper.parseFullExcel(fileContent);
+                Curriculum importedData = result.curriculum;
 
                 if (editMode) {
-                    // Giu nguyen Curriculum_ID, Curriculum_Code, Major, Status, IsActive cua ban ghi
-                    // dang sua - Excel chi nap lai cac field noi dung (Name, Description, Credits...)
+                    // Edit mode: keep Code, Major, Status, IsActive — refresh content fields only
                     baseCurriculum.setCurriculumName(importedData.getCurriculumName());
                     baseCurriculum.setEnglishName(importedData.getEnglishName());
                     baseCurriculum.setDescription(importedData.getDescription());
                     baseCurriculum.setDecisionNo(importedData.getDecisionNo());
                     baseCurriculum.setDecisionDate(importedData.getDecisionDate());
                     baseCurriculum.setTotalCredits(importedData.getTotalCredits());
+                    if (importedData.getVersion() != null && !importedData.getVersion().isEmpty()) {
+                        baseCurriculum.setVersion(importedData.getVersion());
+                    }
+
+                    // Re-import PLOs if any found in the file
+                    if (!result.plos.isEmpty()) {
+                        ploDAO.deletePLOsByCurriculum(curriculumId);
+                        for (PloRow pr : result.plos) {
+                            ploDAO.addPLO(curriculumId, pr.ploCode, pr.description);
+                        }
+                    }
+
+                    // Re-import subjects if any found in the file
+                    if (!result.subjects.isEmpty()) {
+                        subjectDAO.removeAllSubjectsFromCurriculum(curriculumId);
+                        for (SubjectRow sr : result.subjects) {
+                            String sid = subjectDAO.findSubjectIdByCode(sr.subjectCode);
+                            if (sid != null) {
+                                subjectDAO.addSubjectToCurriculum(curriculumId, sid, sr.semesterNo, true);
+                            }
+                        }
+                    }
+
                     req.setAttribute("curriculum", baseCurriculum);
+                    int ploCount = result.plos.size();
+                    int subjCount = result.subjects.isEmpty() ? 0 :
+                            (int) result.subjects.stream().filter(s -> subjectDAO.findSubjectIdByCode(s.subjectCode) != null).count();
+                    req.setAttribute("successMessage",
+                            "Re-imported from Excel: " + ploCount + " PLO(s) and " + subjCount + " subject(s) refreshed. Verify then save.");
                 } else {
-                    // ĐỒNG BỘ: Mặc định dữ liệu vừa bóc tách từ Excel nhận trạng thái tiến trình là 0 (Draft)
+                    // Create mode: new curriculum from Excel
                     importedData.setStatus(0);
-                    // Mở kích hoạt Is_Active hiển thị hệ thống mặc định
                     importedData.setIsActive(false);
+                    // Stash PLO & subject rows in session so they can be saved after Create
+                    req.getSession().setAttribute("pendingImportPlos", result.plos);
+                    req.getSession().setAttribute("pendingImportSubjects", result.subjects);
                     req.setAttribute("curriculum", importedData);
+                    req.setAttribute("successMessage",
+                            "Imported from Excel: " + result.plos.size() + " PLO(s) and "
+                            + result.subjects.size() + " subject(s) detected. Choose Major and click Create to save.");
                 }
-                req.setAttribute("successMessage",
-                        "Imported successfully from Excel! Please verify data" + (editMode ? "" : " and choose Major") + " before saving.");
             } else {
                 req.setAttribute("errorMessage", "Please select a valid Excel file.");
                 if (editMode) req.setAttribute("curriculum", baseCurriculum);
@@ -260,25 +297,74 @@ public class CurriculumServlet extends HttpServlet {
             req.setAttribute("errorMessage", "Error parsing Excel file: " + e.getMessage());
             if (editMode) req.setAttribute("curriculum", baseCurriculum);
         }
+
         req.setAttribute("majors", majorDAO.getAllMajors());
         req.setAttribute("isEdit", editMode);
         forward(req, res, "/WEB-INF/views/curriculum/form.jsp");
     }
 
-    private void doCreate(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+    @SuppressWarnings("unchecked")
+    private void doCreate(HttpServletRequest req, HttpServletResponse res) throws IOException, ServletException {
+        // Chỉ Admin được tạo Curriculum mới — Designer chỉ thiết kế Subject.
+        if (!requireRole(req, res, "Admin"))
             return;
         User user = getLoggedUser(req);
         Curriculum c = buildFromRequest(req);
         c.setCreatedBy(user.getUserId());
-        
-        // Gọi hàm addCurriculum, DB tự gán Status = 0 (Nhờ Default Constraint) và Is_Active = 1
-        curriculumDAO.addCurriculum(c);
+
+        if (c.getCurriculumCode() == null || c.getCurriculumCode().trim().isEmpty()
+                || curriculumDAO.checkCurriculumCodeExists(c.getCurriculumCode().trim())) {
+            req.setAttribute("errorMessage", "Could not create curriculum. The Curriculum Code \""
+                    + c.getCurriculumCode() + "\" is empty or already exists, please choose another one.");
+            req.setAttribute("curriculum", c);
+            req.setAttribute("majors", majorDAO.getAllMajors());
+            req.setAttribute("isEdit", false);
+            forward(req, res, "/WEB-INF/views/curriculum/form.jsp");
+            return;
+        }
+
+        String newId = curriculumDAO.addCurriculumAndReturnId(c);
+
+        if (newId == null) {
+            // Thực sự lưu thất bại (lỗi DB/ràng buộc) — báo lỗi rõ ràng, KHÔNG redirect "created" giả.
+            req.setAttribute("errorMessage", "Could not create curriculum. Please check the required fields and try again.");
+            req.setAttribute("curriculum", c);
+            req.setAttribute("majors", majorDAO.getAllMajors());
+            req.setAttribute("isEdit", false);
+            forward(req, res, "/WEB-INF/views/curriculum/form.jsp");
+            return;
+        }
+
+        HttpSession session = req.getSession(false);
+        if (session != null) {
+            List<PloRow> pendingPlos = (List<PloRow>) session.getAttribute("pendingImportPlos");
+            List<SubjectRow> pendingSubjects = (List<SubjectRow>) session.getAttribute("pendingImportSubjects");
+            if (pendingPlos != null) {
+                for (PloRow pr : pendingPlos) {
+                    ploDAO.addPLO(newId, pr.ploCode, pr.description);
+                }
+                session.removeAttribute("pendingImportPlos");
+            }
+            if (pendingSubjects != null) {
+                for (SubjectRow sr : pendingSubjects) {
+                    String sid = subjectDAO.findSubjectIdByCode(sr.subjectCode);
+                    if (sid != null) {
+                        subjectDAO.addSubjectToCurriculum(newId, sid, sr.semesterNo, true);
+                    }
+                }
+                session.removeAttribute("pendingImportSubjects");
+            }
+        }
+
+        // Admin tạo Curriculum thì duyệt và kích hoạt luôn, không cần qua vòng Review.
+        curriculumDAO.approveCurriculum(newId);
+        curriculumDAO.toggleActive(newId, true);
+
         res.sendRedirect(req.getContextPath() + "/curriculum/list?msg=created");
     }
 
     private void doUpdate(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         
         String curriculumId = req.getParameter("curriculumId");
@@ -290,7 +376,7 @@ public class CurriculumServlet extends HttpServlet {
     }
 
     private void doSubmit(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String id = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, id)) return;
@@ -329,7 +415,7 @@ public class CurriculumServlet extends HttpServlet {
     // ===== PO / PLO / Mapping handlers =====
 
     private void doAddPo(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -340,7 +426,7 @@ public class CurriculumServlet extends HttpServlet {
     }
 
     private void doDeletePo(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -350,7 +436,7 @@ public class CurriculumServlet extends HttpServlet {
     }
 
     private void doAddPlo(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -361,7 +447,7 @@ public class CurriculumServlet extends HttpServlet {
     }
 
     private void doDeletePlo(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -371,7 +457,7 @@ public class CurriculumServlet extends HttpServlet {
     }
 
     private void doSaveMapping(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -396,7 +482,7 @@ public class CurriculumServlet extends HttpServlet {
      * curriculum con o trang thai Draft - Status = 0).
      */
     private void doAddSubject(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -429,7 +515,7 @@ public class CurriculumServlet extends HttpServlet {
      * curriculum con o trang thai Draft - Status = 0).
      */
     private void doRemoveSubject(HttpServletRequest req, HttpServletResponse res) throws IOException {
-        if (!requireRole(req, res, "Designer", "Admin"))
+        if (!requireRole(req, res, "Admin"))
             return;
         String curriculumId = req.getParameter("curriculumId");
         if (!checkEditPermission(req, res, curriculumId)) return;
@@ -550,17 +636,10 @@ public class CurriculumServlet extends HttpServlet {
     private boolean isAllowedToEdit(User user, String curriculumId) {
         if (user == null) return false;
         String roleName = user.getRole() != null ? user.getRole().getRoleName() : "";
-        
-        // Admin thì luôn được sửa mọi thứ
-        boolean isAdmin = "Admin".equalsIgnoreCase(roleName) || user.hasRole("Admin");
-        if (isAdmin) return true;
-        
-        // Designer thì PHẢI được Assign mới được sửa
-        boolean isDesigner = "Designer".equalsIgnoreCase(roleName) || user.hasRole("Designer") || user.isDesigner();
-        if (isDesigner) {
-            return curriculumDAO.checkAssignment(curriculumId, user.getUserId(), "Designer");
-        }
-        return false;
+
+        // Chỉ Admin được sửa cấu trúc Curriculum (PO/PLO/Subject-linking/Submit).
+        // Designer giờ chỉ thiết kế Subject (qua trang /subject), không sửa Curriculum nữa.
+        return "Admin".equalsIgnoreCase(roleName) || user.hasRole("Admin");
     }
 
     // Hàm gọi để chặn hoặc đá văng ra ngoài nếu cố tình vi phạm
